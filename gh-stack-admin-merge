@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Merge a GitHub stack from its bottom PR up, and bypass the rules that the caller is
+# permitted to bypass.
+#
+# GitHub merges a stacked PR only through the asynchronous merge API, and permits a
+# bypass only on the bottom unmerged PR of the stack. So each PR merges alone. After
+# each merge, GitHub rebases the next PR onto the stack base, and this script waits
+# for that rebase before it merges the next PR.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: gh stack-admin-merge <stack | pr | pr-url> [flags]
+
+Merge the open PRs of a stack, bottom first, with the rule bypass of your role.
+
+  <stack | pr | pr-url>  The stack number, or any PR of the stack.
+  -u, --until <pr>       Merge up to and including this PR. Default: the top PR.
+  -m, --method <method>  squash, merge or rebase. Default: squash.
+  -n, --dry-run          Show the PRs that would merge. Merge nothing.
+  -y, --yes              Do not ask for confirmation.
+  -R, --repo owner/repo  Default: the repository of the PR URL, else of the current directory.
+EOF
+}
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+api() { gh api -H 'X-GitHub-Api-Version: 2026-03-10' "$@"; }
+
+# Prints the number of a PR that is given as a number or a URL.
+pr_number() {
+  if [[ $1 =~ ^https://github\.com/[^/]+/[^/]+/pull/([0-9]+) ]]; then
+    echo "${BASH_REMATCH[1]}"
+  elif [[ $1 =~ ^[0-9]+$ ]]; then
+    echo "$1"
+  else
+    die "not a number or a PR URL: $1"
+  fi
+}
+
+target="" until="" method=squash dry=0 yes=0 repo=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    -u | --until) until=${2:?--until needs a PR}; shift 2 ;;
+    -m | --method) method=${2:?--method needs a method}; shift 2 ;;
+    -n | --dry-run) dry=1; shift ;;
+    -y | --yes) yes=1; shift ;;
+    -R | --repo) repo=${2:?--repo needs owner/repo}; shift 2 ;;
+    -h | --help) usage; exit 0 ;;
+    -*) usage >&2; die "unknown flag: $1" ;;
+    *) [ -z "$target" ] || { usage >&2; die "give one stack or PR"; }; target=$1; shift ;;
+  esac
+done
+[ -n "$target" ] || { usage >&2; exit 2; }
+case $method in squash | merge | rebase) ;; *) die "--method must be squash, merge or rebase" ;; esac
+command -v jq >/dev/null || die "jq is required: https://jqlang.org/download/"
+
+number=$(pr_number "$target")
+if [ -n "$until" ]; then until=$(pr_number "$until"); fi
+if [ -z "$repo" ] && [[ $target =~ ^https://github\.com/([^/]+/[^/]+)/pull/ ]]; then
+  repo=${BASH_REMATCH[1]}
+fi
+if [ -z "$repo" ]; then
+  repo=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null) ||
+    die "not in a GitHub repository: pass -R owner/repo or a PR URL"
+fi
+
+# Stack numbers and PR numbers share one sequence, so a number names one or the other.
+if ! stack=$(api "repos/$repo/stacks/$number" 2>/dev/null); then
+  pr=$(api "repos/$repo/pulls/$number" 2>/dev/null) || die "#$number is neither a stack nor a PR of $repo"
+  stack_number=$(jq -r '.stack.number // empty' <<<"$pr")
+  [ -n "$stack_number" ] || die "PR #$number is not in a stack"
+  stack=$(api "repos/$repo/stacks/$stack_number")
+fi
+stack_number=$(jq -r .number <<<"$stack")
+base=$(jq -r .base.ref <<<"$stack")
+
+# The stack lists its PRs bottom first. The plan is the open PRs up to --until.
+plan=() titles=() drafts=() conflicts=() above=() reached=0
+while IFS=$'\t' read -r num state draft title; do
+  if [ "$reached" = 1 ]; then
+    [ "$state" = merged ] || above+=("#$num")
+    continue
+  fi
+  case $state in
+    merged) [ "$num" != "$until" ] || die "#$until is already merged"; continue ;;
+    open) ;;
+    *) die "#$num is closed and not merged, so the PRs above it cannot merge" ;;
+  esac
+  plan+=("$num")
+  titles+=("$title")
+  [ "$draft" = false ] || drafts+=("#$num")
+  [ "$num" != "$until" ] || reached=1
+done < <(jq -r '.pull_requests[] | [.number, (if .merged_at then "merged" else .state end), .draft, .title] | @tsv' <<<"$stack")
+
+[ -z "$until" ] || [ "$reached" = 1 ] || die "#$until is not a PR of stack #$stack_number"
+[ ${#plan[@]} -gt 0 ] || { echo "stack #$stack_number has no open PR"; exit 0; }
+
+echo "$repo stack #$stack_number into $base, bottom first ($method):"
+for i in "${!plan[@]}"; do
+  state=$(gh pr view "${plan[$i]}" -R "$repo" --json mergeable,mergeStateStatus -q '"\(.mergeable)/\(.mergeStateStatus)"')
+  printf '  %d. #%s  %s  [%s]\n' $((i + 1)) "${plan[$i]}" "${titles[$i]}" "$state"
+  [[ $state != CONFLICTING/* ]] || conflicts+=("#${plan[$i]}")
+done
+[ ${#above[@]} -eq 0 ] || echo "stays open: ${above[*]}"
+
+# A draft or a conflict stops the merge. Refuse before the first merge, so that the
+# plan does not merge in part.
+[ ${#drafts[@]} -eq 0 ] || die "draft PRs cannot merge: ${drafts[*]}"
+[ ${#conflicts[@]} -eq 0 ] || die "PRs with conflicts: ${conflicts[*]}. Rebase the stack first"
+if [ "$dry" = 1 ]; then
+  echo "dry run: nothing merged"
+  exit 0
+fi
+if [ "$yes" = 0 ] && [ -t 0 ]; then
+  read -r -p "Merge ${#plan[@]} PRs into $base and bypass the rules? [y/N] " answer
+  [[ $answer == [yY]* ]] || { echo "nothing merged"; exit 1; }
+fi
+
+# Returns when GitHub has rebased the PR onto the stack base and knows that it can merge.
+wait_ready() {
+  local pr=$1 s=""
+  for _ in $(seq 120); do
+    s=$(gh pr view "$pr" -R "$repo" --json baseRefName,mergeable -q '"\(.baseRefName) \(.mergeable)"')
+    case "$s" in
+      "$base MERGEABLE") return 0 ;;
+      *CONFLICTING) die "#$pr conflicts with $base" ;;
+    esac
+    sleep 5
+  done
+  die "#$pr is not ready after 10 min: $s"
+}
+
+for pr in "${plan[@]}"; do
+  wait_ready "$pr"
+  sha=$(gh pr view "$pr" -R "$repo" --json headRefOid -q .headRefOid)
+  resp=$(api -X PUT "repos/$repo/pulls/$pr/merge-async" \
+    -f merge_method="$method" -f merge_action=direct_merge -F bypass_rules=true -f sha="$sha") ||
+    die "#$pr: $resp"
+  status=$(jq -r .status <<<"$resp")
+  uuid=$(jq -r '.details.uuid // empty' <<<"$resp")
+  while [ "$status" = pending ]; do
+    sleep 5
+    resp=$(api "repos/$repo/pulls/$pr/merge-async/$uuid")
+    status=$(jq -r .status <<<"$resp")
+  done
+  [ "$status" = merged ] || die "#$pr: $resp"
+  echo "merged #$pr ($(jq -r '.details.sha // empty' <<<"$resp" | cut -c1-10))"
+done
+
+echo "done. Run 'gh stack sync --prune' in a checkout of the stack to update its branches."
