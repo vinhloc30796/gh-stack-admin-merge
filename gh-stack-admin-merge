@@ -8,6 +8,9 @@
 # for that rebase before it merges the next PR.
 set -euo pipefail
 
+# A release tag v<version> must match this value. The release workflow checks it.
+version=0.1.0
+
 usage() {
   cat <<'EOF'
 Usage: gh stack-admin-merge <stack | pr | pr-url> [flags]
@@ -20,6 +23,7 @@ Merge the open PRs of a stack, bottom first, with the rule bypass of your role.
   -n, --dry-run          Show the PRs that would merge. Merge nothing.
   -y, --yes              Do not ask for confirmation.
   -R, --repo owner/repo  Default: the repository of the PR URL, else of the current directory.
+  -V, --version          Print the version.
 EOF
 }
 
@@ -50,6 +54,7 @@ while [ $# -gt 0 ]; do
     -y | --yes) yes=1; shift ;;
     -R | --repo) repo=${2:?--repo needs owner/repo}; shift 2 ;;
     -h | --help) usage; exit 0 ;;
+    -V | --version) echo "$version"; exit 0 ;;
     -*) usage >&2; die "unknown flag: $1" ;;
     *) [ -z "$target" ] || { usage >&2; die "give one stack or PR"; }; target=$1; shift ;;
   esac

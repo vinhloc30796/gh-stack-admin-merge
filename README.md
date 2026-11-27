@@ -12,10 +12,14 @@ those rules, this extension merges the stack anyway, the same as
 ## Install
 
 ```bash
-gh extension install <owner>/gh-stack-admin-merge
+gh extension install vinhloc30796/gh-stack-admin-merge
 ```
 
 It needs `gh` and [`jq`](https://jqlang.org/download/).
+
+To update it, run `gh extension upgrade stack-admin-merge`. To keep one version, add
+`--pin v0.1.0` to the install command. The versions are on the
+[releases page](https://github.com/vinhloc30796/gh-stack-admin-merge/releases).
 
 ## Quickstart
 
@@ -89,6 +93,14 @@ extension merges one pull request at a time:
 - It does not use the merge queue, because a bypass merges directly.
 - Unlike `gh stack merge`, the whole stack does not merge as one operation. Each pull
   request is a separate merge.
+
+## Release
+
+1. Set `version` in `gh-stack-admin-merge` to the new version, and commit.
+2. Push a tag with the same version: `git tag v0.2.0 && git push origin main v0.2.0`.
+
+The release workflow runs shellcheck, checks that the tag matches `version`, and
+publishes the release with notes from the commits.
 
 ## License
 
