@@ -37,6 +37,9 @@ To update it, run `gh extension upgrade stack-admin-merge`. To keep one version,
    gh stack-admin-merge <stack or pr>
    ```
 
+   It asks before each pull request. Answer `y` to merge it. Any other answer stops,
+   and the pull requests that merged stay merged. Add `-y` to merge with no question.
+
    Or merge only the bottom part, up to and including one pull request:
 
    ```bash
@@ -56,7 +59,7 @@ To update it, run `gh extension upgrade stack-admin-merge`. To keep one version,
 | `-u, --until <pr>` | Merge up to and including this pull request. Default: the top one. |
 | `-m, --method <method>` | `squash`, `merge` or `rebase`. Default: `squash`. |
 | `-n, --dry-run` | Show the pull requests that would merge. Merge nothing. |
-| `-y, --yes` | Do not ask for confirmation. Without a terminal, it does not ask. |
+| `-y, --yes` | Do not ask before each merge. Without a terminal, it does not ask. |
 | `-R, --repo owner/repo` | Default: the repository of a pull request URL, else of the current directory. |
 
 A pull request can be a number or a URL. With a URL, the command runs from any
@@ -73,7 +76,8 @@ extension merges one pull request at a time:
 2. It refuses to start when one of them is a draft or has conflicts, so the plan
    does not merge in part.
 3. For each pull request, it waits until GitHub has rebased it onto the base of the
-   stack and can merge it. Then it merges it with `bypass_rules`.
+   stack and can merge it. It shows the state of the pull request and asks. Then it
+   merges it with `bypass_rules`.
 
 ## If it stops
 
@@ -83,6 +87,7 @@ extension merges one pull request at a time:
 | `PRs with conflicts` | Rebase the stack (`gh stack rebase` and `gh stack push`, or **Rebase stack** on GitHub), then run the command again. |
 | `not in a GitHub repository` | Run it in a clone of the repository, or add `-R owner/repo`. |
 | It stops after some merges | The pull requests below the failure stay merged. Fix the cause and run the same command again. It skips the merged pull requests. |
+| `stopped` | You did not answer `y`. Run the same command again to continue from the first open pull request. |
 
 ## Limits
 

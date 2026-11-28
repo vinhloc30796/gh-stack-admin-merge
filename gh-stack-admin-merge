@@ -9,19 +9,20 @@
 set -euo pipefail
 
 # A release tag v<version> must match this value. The release workflow checks it.
-version=0.1.0
+version=0.2.0
 
 usage() {
   cat <<'EOF'
 Usage: gh stack-admin-merge <stack | pr | pr-url> [flags]
 
-Merge the open PRs of a stack, bottom first, with the rule bypass of your role.
+Merge the open PRs of a stack, bottom first, with the rule bypass of your role. It asks
+before each merge.
 
   <stack | pr | pr-url>  The stack number, or any PR of the stack.
   -u, --until <pr>       Merge up to and including this PR. Default: the top PR.
   -m, --method <method>  squash, merge or rebase. Default: squash.
   -n, --dry-run          Show the PRs that would merge. Merge nothing.
-  -y, --yes              Do not ask for confirmation.
+  -y, --yes              Do not ask before each merge.
   -R, --repo owner/repo  Default: the repository of the PR URL, else of the current directory.
   -V, --version          Print the version.
 EOF
@@ -120,10 +121,9 @@ if [ "$dry" = 1 ]; then
   echo "dry run: nothing merged"
   exit 0
 fi
-if [ "$yes" = 0 ] && [ -t 0 ]; then
-  read -r -p "Merge ${#plan[@]} PRs into $base and bypass the rules? [y/N] " answer
-  [[ $answer == [yY]* ]] || { echo "nothing merged"; exit 1; }
-fi
+ask=0
+[ "$yes" = 1 ] || [ ! -t 0 ] || ask=1
+merged=()
 
 # Returns when GitHub has rebased the PR onto the stack base and knows that it can merge.
 wait_ready() {
@@ -139,8 +139,22 @@ wait_ready() {
   die "#$pr is not ready after 10 min: $s"
 }
 
-for pr in "${plan[@]}"; do
+# Shows the PR as GitHub sees it after the merge below it, and asks. Any answer but yes
+# stops the run. The PRs that merged stay merged.
+confirm() {
+  local i=$1 pr=${plan[$1]} state answer=""
+  state=$(gh pr view "$pr" -R "$repo" --json mergeable,mergeStateStatus -q '"\(.mergeable)/\(.mergeStateStatus)"')
+  printf '%d/%d. #%s  %s  [%s]\n' $((i + 1)) "${#plan[@]}" "$pr" "${titles[$i]}" "$state"
+  read -r -p "Merge #$pr into $base and bypass the rules? [y/N] " answer || true
+  [[ $answer == [yY]* ]] && return 0
+  echo "stopped. merged: ${merged[*]:-none}. still open:$(printf ' #%s' "${plan[@]:i}")"
+  exit 1
+}
+
+for i in "${!plan[@]}"; do
+  pr=${plan[$i]}
   wait_ready "$pr"
+  [ "$ask" = 0 ] || confirm "$i"
   sha=$(gh pr view "$pr" -R "$repo" --json headRefOid -q .headRefOid)
   resp=$(api -X PUT "repos/$repo/pulls/$pr/merge-async" \
     -f merge_method="$method" -f merge_action=direct_merge -F bypass_rules=true -f sha="$sha") ||
@@ -153,6 +167,7 @@ for pr in "${plan[@]}"; do
     status=$(jq -r .status <<<"$resp")
   done
   [ "$status" = merged ] || die "#$pr: $resp"
+  merged+=("#$pr")
   echo "merged #$pr ($(jq -r '.details.sha // empty' <<<"$resp" | cut -c1-10))"
 done
 
